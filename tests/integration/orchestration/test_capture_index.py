@@ -19,7 +19,12 @@ import pytest
 from fpl_ingest.cli import main
 from fpl_ingest.extract.http.sync_http import FPLClientError
 from tests.support import raw_contract_schema
-from tests.support.cli_fakes import MINIMAL_BOOTSTRAP, _make_async_client, _raw_response
+from tests.support.cli_fakes import (
+    MINIMAL_BOOTSTRAP,
+    _make_async_client,
+    _raw_event_status_response,
+    _raw_response,
+)
 from tests.support.run_helpers import _history_failing_for, _manifest
 
 # A bootstrap whose lowest-id event has a 2026 deadline: season 2026-27.
@@ -35,10 +40,10 @@ BOOTSTRAP_2026 = {
 _SHARED_FIELDS = ("received_at", "content_sha256", "shape_ok", "season")
 
 
-def _run(raw: Path, client) -> int:
+def _run(raw: Path, client, *args: str) -> int:
     with patch("fpl_ingest.orchestration.runner.AsyncFPLClient", return_value=client):
         try:
-            main(["--raw-dir", str(raw)])
+            main(["--raw-dir", str(raw), *args])
         except SystemExit as exc:
             return int(exc.code or 0)
     return 0
@@ -199,6 +204,52 @@ class TestEventStatusFetchedFirst:
         assert calls[:2] == ["event-status", "bootstrap-static"]
         received = {c["endpoint"]: c["received_at"] for c in manifest["captures"]}
         assert received["event-status"] < received["bootstrap-static"]
+
+
+class TestBootstrapPrefetch:
+
+    @pytest.mark.regression
+    @pytest.mark.covers("#65 AC1")
+    def test_strict_invalid_status_skips_bootstrap(self, tmp_path, caplog):
+        """#65 fetched bootstrap and discarded it despite reporting it as not attempted."""
+        raw = tmp_path / "raw"
+        client = _make_async_client(bootstrap=BOOTSTRAP_2026)
+        client.get_event_status_raw.return_value = _raw_event_status_response({"not": "status"})
+
+        assert _run(raw, client, "--strict") == 1
+        client.get_bootstrap_raw.assert_not_awaited()
+        manifest = _manifest(raw)
+        bootstrap = manifest["endpoints"]["bootstrap-static"]
+        assert bootstrap["attempted"] == 0
+        assert "not attempted: the event-status stage failed" in bootstrap["failures"][0]["reason"]
+        (status,) = manifest["captures"]
+        assert status["endpoint"] == "event-status"
+        assert status["shape_ok"] is False
+        assert _payload_keys_on_disk(raw) == [status["key"]]
+        assert status["season"] is None
+        assert _sidecar_for(raw, status["key"])["season"] is None
+        assert "season_source=none" in caplog.text
+
+    @pytest.mark.covers("#65 AC2")
+    @pytest.mark.parametrize(
+        "args, valid_status", [([], False), (["--strict"], True)], ids=["invalid-non-strict", "valid-strict"]
+    )
+    def test_continuing_run_captures_bootstrap_once(self, tmp_path, args, valid_status):
+        raw = tmp_path / "raw"
+        client = _make_async_client(bootstrap=BOOTSTRAP_2026)
+        if not valid_status:
+            client.get_event_status_raw.return_value = _raw_event_status_response({"not": "status"})
+
+        _run(raw, client, *args)
+        client.get_bootstrap_raw.assert_awaited_once()
+        manifest = _manifest(raw)
+        (bootstrap,) = [c for c in manifest["captures"] if c["endpoint"] == "bootstrap-static"]
+        assert bootstrap["key"] in _payload_keys_on_disk(raw)
+        assert manifest["endpoints"]["bootstrap-static"]["attempted"] == 1
+        (status,) = [c for c in manifest["captures"] if c["endpoint"] == "event-status"]
+        assert status["shape_ok"] is valid_status
+        assert status["season"] == "2026-27"
+        assert _sidecar_for(raw, status["key"])["season"] == "2026-27"
 
 
 class TestSeasonWithoutUsableBootstrap:

@@ -554,7 +554,7 @@ reasons behind the fields stay here:
   of its lowest-id event gives `Y-(Y+1 mod 100)`. It is `null` when the run has no usable
   bootstrap; there is no fallback, because reading an earlier run's manifest back would break
   the write-only backend. event-status is still fetched first, but written after bootstrap is
-  fetched, so its sidecar carries the season too.
+  fetched, so its sidecar carries the season too, unless a strict run stops at event-status (§A.5).
 - `request_url` is the exact URL, including any query string. `requested_at` and
   `received_at` bound the observation instant.
 - `http_status`: only 2xx should ever be written, but record it.
@@ -620,6 +620,12 @@ would mean the finality signal describes a moment *after* the payloads it labels
 Since 2.1.0 (#62) that ordering is about the **fetch**. The run fetches event-status, then
 bootstrap-static, derives the season, and only then writes event-status, so its immutable
 sidecar can carry the season. Its `received_at` still precedes bootstrap-static's.
+
+If `--strict` will stop the run because event-status failed its shape check (#65), the run
+skips the bootstrap-static request. The manifest records it as not attempted. Any retained
+event-status response has `season: null` in its sidecar and capture entry, and the run logs
+`season_source=none`. This uses the existing nullable field. Non-strict runs still fetch and
+capture bootstrap-static after an invalid event-status.
 
 ### Backfill catalog — `raw/{source}/_catalog/backfill/{run_id}.json`
 

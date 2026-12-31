@@ -8,6 +8,7 @@ A.5): capturing it last would mean the finality signal describes a moment
 after the payloads it labels. That ordering is about the fetch: in a full run
 the payload is written only after bootstrap-static has been fetched and the
 run's season set (``before_write``), so its sidecar carries the season (#62).
+A strict run aborting on invalid event-status skips that prefetch (#65).
 
 Also parses the captured payload into a compact per-event finality map —
 ``{event_id: {"points": "p"|"r", "bonus_added": bool}}`` — which becomes the
@@ -26,6 +27,7 @@ from fpl_ingest.extract.http.client import _ENDPOINTS, AsyncFPLClient, RawRespon
 from fpl_ingest.extract.http.local_writer import LocalRawWriter
 from fpl_ingest.extract.http.response_router import ResponseClass, record_no_response, route_and_record
 from fpl_ingest.extract.http.sync_http import FPLClientError
+from fpl_ingest.extract.season import resolve_season
 from fpl_ingest.orchestration.execution_state import PipelineExecutionState
 from fpl_ingest.orchestration.stage_result import (
     StageLineage,
@@ -59,6 +61,7 @@ async def ingest_event_status(
     *,
     execution_state: PipelineExecutionState | None = None,
     before_write: Callable[[], Awaitable[None]] | None = None,
+    strict: bool = False,
 ) -> StageOutcome[Finality | None]:
     """Fetch event-status and capture the response verbatim into raw storage.
 
@@ -70,6 +73,8 @@ async def ingest_event_status(
             The runner fetches bootstrap-static here to set the run's season,
             so event-status is still observed first but its immutable sidecar
             carries the season (#62 D1). Not called when the fetch fails.
+        strict: Skip the prefetch on an invalid response. The runner will
+            abort before the bootstrap stage can capture it (#65).
 
     Returns:
         StageOutcome whose ``output`` is the parsed per-event finality map when
@@ -93,10 +98,13 @@ async def ingest_event_status(
         )
         return StageOutcome(result=StageResult(stage="event_status", errors=1), output=None)
 
-    if before_write is not None:
-        await before_write()
-
     shape = validate_event_status_shape(raw)
+    if before_write is not None:
+        if strict and not shape["ok"]:
+            raw_writer.set_season(resolve_season(None, shape_ok=False, logger=logger))
+        else:
+            await before_write()
+
     routed = route_and_record(raw_writer, RAW_ENDPOINT, raw, shape, label="event-status")
     write = routed.write
     if write is None:  # a 429 or 5xx that outlived the client's retries

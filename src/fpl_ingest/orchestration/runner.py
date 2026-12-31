@@ -509,6 +509,7 @@ async def run_pipeline(*, args, config, logger: logging.Logger) -> int:
                     raw_writer,
                     execution_state=execution_state,
                     before_write=_fetch_bootstrap_and_set_season,
+                    strict=args.strict,
                 ),
                 stage_results=stage_results,
                 logger=logger,
